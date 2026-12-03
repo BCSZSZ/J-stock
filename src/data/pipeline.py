@@ -21,15 +21,17 @@ class StockETLPipeline:
     Features: Progress bar, error handling, summary reports.
     """
 
-    def __init__(self, api_key: str, data_root: str = "./data"):
+    def __init__(self, api_key: str, data_root: str = "./data", prices_presynced: bool = False):
         """
         Initialize the pipeline.
 
         Args:
             api_key: J-Quants API key.
             data_root: Root directory for data lake.
+            prices_presynced: raw_prices already refreshed by market_sync; skip per-ticker OHLC calls.
         """
         self.manager = StockDataManager(api_key, data_root)
+        self.manager.prices_presynced = prices_presynced
         self.results: List[Dict[str, Any]] = []
         logger.info("ETL Pipeline initialized")
 

@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.client.jquants_client import JQuantsV2Client
 from src.data.benchmark_manager import update_benchmarks
+from src.data.market_sync import sync_market_prices
 from src.data.pipeline import StockETLPipeline
 
 # Configure logging
@@ -79,6 +80,22 @@ def load_monitor_list(file_path: str = "data/monitor_list.json") -> List[str]:
         raise
 
 
+def _sync_market_prices(client: JQuantsV2Client, data_root: str) -> bool:
+    """Refresh raw_prices for the whole market (one request per trading day).
+
+    Returns True when raw_prices are now current, so per-ticker OHLC calls can be skipped.
+    """
+    result = sync_market_prices(client, data_root)
+    if result is None:
+        logger.info("No market bar store (run tools/fetch_jquants_bulk.py); using per-ticker price fetch")
+        return False
+    logger.info(
+        f"Market prices synced: new dates {result['new_dates'] or 'none'}, "
+        f"{result['written']} price files rebuilt"
+    )
+    return True
+
+
 def run_fetch(
     monitor_list_file: str = "data/monitor_list.json",
     recompute_features: bool = False,
@@ -123,8 +140,14 @@ def run_fetch(
                 f"⚠️ TOPIX update issue: {benchmark_result.get('error', 'Unknown')}"
             )
 
+        prices_presynced = _sync_market_prices(client, data_root)
+    else:
+        prices_presynced = False
+
     # Step 2: Initialize pipeline
-    pipeline = StockETLPipeline(api_key, data_root=data_root)
+    pipeline = StockETLPipeline(
+        api_key, data_root=data_root, prices_presynced=prices_presynced
+    )
 
     # Step 3: Run batch processing with full ETL or recompute-only
     summary = pipeline.run_batch(

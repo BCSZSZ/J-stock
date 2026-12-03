@@ -105,6 +105,9 @@ class StockDataManager:
         """
         self.client = JQuantsV2Client(api_key) if api_key else None
         self.data_root = Path(data_root)
+        # True once market_sync has refreshed raw_prices for the whole market:
+        # existing price files are then used as-is instead of per-ticker API calls.
+        self.prices_presynced = False
 
         # Create Data Lake structure
         self.dirs = {
@@ -147,6 +150,9 @@ class StockDataManager:
             Tuple of (Updated DataFrame, has_new_data flag)
         """
         file_path = self.dirs["raw_prices"] / f"{code}.parquet"
+
+        if self.prices_presynced and file_path.exists():
+            return pd.read_parquet(file_path), False
 
         if not file_path.exists():
             logger.info(f"[{code}] Cold start: Fetching 5 years of history")
@@ -371,6 +377,19 @@ class StockDataManager:
         if not bars:
             logger.info(f"[{code}] No new data available")
             return existing_df, False  # No new data
+
+        # New bars come adjusted to today's basis; move existing rows onto it too
+        # when a split/consolidation (AdjFactor != 1) occurred in the new range.
+        factor = float(
+            pd.to_numeric(pd.Series([b.get("AdjFactor") for b in bars]), errors="coerce")
+            .fillna(1.0)
+            .prod()
+        )
+        if factor != 1.0:
+            logger.info(f"[{code}] AdjFactor {factor:g} in new bars; re-adjusting existing rows")
+            for col in ["Open", "High", "Low", "Close"]:
+                existing_df[col] = existing_df[col] * factor
+            existing_df["Volume"] = existing_df["Volume"] / factor
 
         # Normalize and merge
         new_df = self._normalize_ohlc_data(bars)
@@ -854,6 +873,7 @@ class StockDataManager:
 
         def _pick_dedup_subset(df: pd.DataFrame) -> Optional[List[str]]:
             candidates = [
+                ["DiscNo"],
                 ["DisclosedUnixTime"],
                 ["DisclosedDate", "TypeOfDocument", "CurrentPeriodEndDate"],
                 ["DiscDate", "TypeOfDocument", "CurrentPeriodEndDate"],

@@ -196,6 +196,11 @@ class JQuantsV2Client:
 
         return self._fetch_paginated("/v2/equities/bars/daily", params)
 
+    def get_daily_bars_by_date(self, date: str) -> List[Dict[str, Any]]:
+        """Fetch daily bars for all listed codes on one date (YYYY-MM-DD)."""
+        logger.info(f"Fetching daily bars for all codes on {date}")
+        return self._fetch_paginated("/v2/equities/bars/daily", {"date": date})
+
     def get_investor_types(
         self, code: str, from_date: Optional[str] = None, to_date: Optional[str] = None
     ) -> List[Dict[str, Any]]:

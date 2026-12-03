@@ -31,6 +31,7 @@ def _run_local_batch_fetch(
     from src.client.jquants_client import JQuantsV2Client
     from src.data.benchmark_manager import update_benchmarks
     from src.data.pipeline import StockETLPipeline
+    from src.data_fetch_manager import _sync_market_prices
 
     load_dotenv()
     api_key = os.getenv("JQUANTS_API_KEY")
@@ -39,6 +40,7 @@ def _run_local_batch_fetch(
         print("❌ 错误: 未找到 JQUANTS_API_KEY")
         return None
 
+    prices_presynced = False
     if not recompute_features:
         client = JQuantsV2Client(api_key)
         benchmark_result = update_benchmarks(client, data_root="data")
@@ -46,7 +48,9 @@ def _run_local_batch_fetch(
         if benchmark_result["success"]:
             print(f"✅ TOPIX已更新: {benchmark_result['topix_records']} 条记录")
 
-    pipeline = StockETLPipeline(api_key, data_root="data")
+        prices_presynced = _sync_market_prices(client, "data")
+
+    pipeline = StockETLPipeline(api_key, data_root="data", prices_presynced=prices_presynced)
     return pipeline.run_batch(
         tickers,
         fetch_aux_data=not recompute_features,
