@@ -6,7 +6,7 @@ Consolidated: data/jquants/<dataset>.parquet          (all files concatenated, d
 Re-runnable: files already on disk with the published size are skipped.
 
     .venv/Scripts/python.exe tools/fetch_jquants_bulk.py
-    .venv/Scripts/python.exe tools/fetch_jquants_bulk.py --consolidate-only
+    .venv/Scripts/python.exe tools/fetch_jquants_bulk.py --consolidate-only [--only /indices/bars/daily]
 """
 
 import argparse
@@ -29,10 +29,17 @@ ENDPOINTS = [
     "/equities/investor-types",
     "/indices/bars/daily/topix",
     "/markets/calendar",
+    # Standard plan
+    "/indices/bars/daily",
+    "/derivatives/bars/daily/options/225",
+    "/markets/margin-interest",
+    "/markets/short-ratio",
+    "/markets/short-sale-report",
+    "/markets/margin-alert",
 ]
 RAW_DIR = Path("data/jquants_bulk")
 OUT_DIR = Path("data/jquants")
-MIN_INTERVAL = 1.1  # bulk/list and bulk/get count toward the 60 req/min Light limit
+MIN_INTERVAL = 0.6  # bulk/list and bulk/get count toward the plan limit (Standard: 120 req/min)
 
 _last = 0.0
 
@@ -85,11 +92,14 @@ def download_all(session: requests.Session) -> list[str]:
     return failures
 
 
-def consolidate() -> None:
+def consolidate(only: list[str] | None = None) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    for ep in ENDPOINTS:
+    for ep in only or ENDPOINTS:
         name = ep.strip("/").replace("/", "_").replace("-", "_")
-        files = sorted((RAW_DIR / ep.strip("/")).rglob("*.csv.gz"))
+        # e.g. indices/bars/daily/topix/ lives inside indices/bars/daily/: keep each endpoint's own files
+        nested = [RAW_DIR / e.strip("/") for e in ENDPOINTS if e.startswith(ep + "/")]
+        files = sorted(f for f in (RAW_DIR / ep.strip("/")).rglob("*.csv.gz")
+                       if not any(f.is_relative_to(n) for n in nested))
         if not files:
             print(f"{name}: no files")
             continue
@@ -116,6 +126,7 @@ def consolidate() -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--consolidate-only", action="store_true")
+    ap.add_argument("--only", nargs="+", metavar="ENDPOINT", help="consolidate just these, e.g. /indices/bars/daily")
     args = ap.parse_args()
 
     failures = []
@@ -124,7 +135,7 @@ def main() -> int:
         session = requests.Session()
         session.headers["x-api-key"] = os.environ["JQUANTS_API_KEY"]
         failures = download_all(session)
-    consolidate()
+    consolidate(args.only)
     if failures:
         print(f"\n{len(failures)} downloads failed:\n" + "\n".join(failures))
         return 1

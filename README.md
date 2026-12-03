@@ -10,6 +10,7 @@
 - 自动维护 `features/raw_prices/raw_trades/raw_financials/metadata/benchmarks`
 - 使用 Parquet 存储，便于回测与策略计算
 - 全市场数据：`tools/fetch_jquants_bulk.py` 下载套餐可取的全部 bulk CSV（`data/jquants_bulk/`）并合并为 `data/jquants/*.parquet`；`tools/rebuild_from_bulk.py` 据此重建 `raw_prices`/`raw_financials`/TOPIX
+- EDINET（Standard）：`tools/fetch_jquants_edinet.py` 按提交日逐日抓取大股东、交叉持股、大量保有报告（只能用 API，没有 bulk），合并为 `data/jquants/edinet_*.parquet`
 - 日常 `fetch`/`production --daily` 按日期每天 1 次请求取全市场日线（`src/data/market_sync.py`），追加到 `data/jquants/equities_bars_daily.parquet`（未调整价 + `AdjFactor`），再整体重算拆股调整生成 `raw_prices`，不再逐只请求日线
 
 ### 2) 交易信号生成
