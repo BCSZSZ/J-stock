@@ -106,3 +106,4 @@ web/_temp_trades.csv
 
 # J-Quants bulk raw downloads
 data/jquants_bulk/
+data/ml/
