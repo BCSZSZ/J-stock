@@ -65,9 +65,24 @@ def test_backtest_buffer_keeps_holdings_and_counts_turnover():
             # stock 0 slips to rank 30 after the first rebalance: inside the keep buffer
             score = 100 - k if not (k == 0 and i >= HORIZON) else 100 - 30.5
             rows.append({"Date": d, "Code": f"{k:04d}", "s": score, "fwd": 0.01, "topix_fwd": 0.0,
-                         "liq_rank": k + 1, "blocked": False})
+                         "liq_rank": k + 1, "blocked": False, "S33": k % 3})
     bt = walkforward.backtest(pd.DataFrame(rows), "s")
     first, second = bt[bt.offset == 0].iloc[0], bt[bt.offset == 0].iloc[1]
     assert first["turnover"] == 1.0  # initial buy
     assert second["turnover"] == 0.0  # stock 0 kept by the buffer
     assert np.isclose(bt["long"], 0.01).all()
+
+
+def test_market_and_sector_features(monkeypatch):
+    from src.ml import panel as panel_mod
+    bars, master, topix = _inputs()
+    monkeypatch.setattr(panel_mod, "MIN_SECTOR_STOCKS", 2)
+    p = build_panel_frame(bars, master, topix, min_adv=0, min_days=25, min_price=0)
+    d = p[p.Date == p.Date.max()].set_index("Code")
+    assert np.isclose(d["sec_ret_5"].iloc[0], d["ret_5"].mean())
+    assert np.isclose(d.loc["11110", "ret_5_vs_sec"], d.loc["11110", "ret_5"] - d["ret_5"].mean())
+    assert np.isclose(d["mkt_ret_5"].iloc[0], (1039.5) / (1034.5) - 1)
+    assert d["breadth_ma25"].iloc[0] == 1.0  # both rising steadily
+    monkeypatch.setattr(panel_mod, "MIN_SECTOR_STOCKS", 3)
+    p = build_panel_frame(bars, master, topix, min_adv=0, min_days=25, min_price=0)
+    assert p["sec_ret_5"].isna().all()  # sector too small

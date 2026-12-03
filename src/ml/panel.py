@@ -4,7 +4,7 @@ One row per (Date, Code) in the point-in-time liquidity universe. Every feature 
 up to the close of Date only; the label is the open(t+1) -> open(t+6) return, ranked
 within that day's universe (y in 0..1).
 
-    .venv/Scripts/python.exe -m src.ml.panel          # -> data/ml/panel_phase1.parquet
+    .venv/Scripts/python.exe -m src.ml.panel          # -> data/ml/panel.parquet
 """
 
 import argparse
@@ -19,7 +19,8 @@ from src.data.market_sync import BARS_FILE, to_ticker
 logger = logging.getLogger(__name__)
 
 HORIZON = 5  # holding days: enter at open t+1, exit at open t+1+HORIZON
-PANEL_FILE = Path("ml") / "panel_phase1.parquet"
+PANEL_FILE = Path("ml") / "panel.parquet"
+MIN_SECTOR_STOCKS = 5
 
 OWN_FEATURES = ["ret_1", "ret_5", "ret_20", "ret_60", "vol_20", "vol_ratio_20", "ma5_gap", "ma25_gap",
                 "range_1", "gap_1", "high60_gap", "log_adv20", "beta_60"]
@@ -31,7 +32,19 @@ INDICATOR_DERIVED = ["ema20_gap", "ema50_gap", "cloud_top_gap", "cloud_bot_gap",
                      "obv_slope_n", "llv9_gap", "bb_squeeze"]
 INDICATOR_SOURCE = ["Date", "Close", "EMA_20", "EMA_50", "Ichi_Tenkan", "Ichi_Kijun", "Ichi_SpanA", "Ichi_SpanB",
                     "MACD_Hist", "OBV_Slope_20", "Volume_SMA_20", "LLV_9", "BB_Width_Q20_100"] + INDICATOR_DIRECT
-FEATURES = OWN_FEATURES + RANK_FEATURES + INDICATOR_DIRECT + INDICATOR_DERIVED
+# Same value for every stock on a date: only useful in combination with stock features.
+MARKET_FEATURES = ["mkt_ret_5", "mkt_ret_20", "mkt_vol_20", "mkt_ma200_gap", "breadth_ma25"]
+# Sector averages over universe stocks only; the raw 33-sector code is a separate group
+# because as a categorical it lets the model memorise "this sector was strong".
+SECTOR_FEATURES = ["sec_ret_5", "sec_ret_20", "sec_ret_60", "ret_5_vs_sec", "ret_20_vs_sec", "vol_20_vs_sec"]
+FEATURE_GROUPS = {
+    "base": OWN_FEATURES + RANK_FEATURES + INDICATOR_DIRECT + INDICATOR_DERIVED,  # phase 1
+    "market": MARKET_FEATURES,
+    "sector": SECTOR_FEATURES,
+    "sector_code": ["S33"],
+}
+CATEGORICAL = ["S33"]
+FEATURES = [c for g in FEATURE_GROUPS.values() for c in g]
 
 
 def _lag(s: pd.Series, pos: np.ndarray, k: int) -> pd.Series:
@@ -87,6 +100,10 @@ def build_panel_frame(bars: pd.DataFrame, master: pd.DataFrame, topix: pd.DataFr
     tpx = tpx.sort_values("Date").reset_index(drop=True)
     tpx["m"] = tpx["Close"].pct_change(fill_method=None)
     tpx["topix_fwd"] = tpx["Open"].shift(-(1 + HORIZON)) / tpx["Open"].shift(-1) - 1
+    tpx["mkt_ret_5"] = tpx["Close"].pct_change(5, fill_method=None)
+    tpx["mkt_ret_20"] = tpx["Close"].pct_change(20, fill_method=None)
+    tpx["mkt_vol_20"] = tpx["m"].rolling(20).std()
+    tpx["mkt_ma200_gap"] = tpx["Close"] / tpx["Close"].rolling(200).mean() - 1
     m = df["Date"].map(tpx.set_index("Date")["m"])
     r = out["ret_1"]
     cov = _roll(r * m, pos, 60, "mean") - _roll(r, pos, 60, "mean") * _roll(m, pos, 60, "mean")
@@ -112,6 +129,19 @@ def build_panel_frame(bars: pd.DataFrame, master: pd.DataFrame, topix: pd.DataFr
     out["y"] = out["fwd"].where(labelled).groupby(out["Date"]).rank(pct=True)
     for col in OWN_FEATURES:
         out[f"{col}_rank"] = out.groupby("Date")[col].rank(pct=True)
+
+    mkt = tpx.set_index("Date")
+    for col in ["mkt_ret_5", "mkt_ret_20", "mkt_vol_20", "mkt_ma200_gap"]:
+        out[col] = out["Date"].map(mkt[col])
+    out["breadth_ma25"] = (out["ma25_gap"] > 0).astype(float).where(out["ma25_gap"].notna()).groupby(out["Date"]).transform("mean")
+
+    sec = out.groupby(["Date", "S33"])
+    enough = sec["Code"].transform("size") >= MIN_SECTOR_STOCKS
+    for k in (5, 20, 60):
+        out[f"sec_ret_{k}"] = sec[f"ret_{k}"].transform("mean").where(enough)
+    out["ret_5_vs_sec"] = out["ret_5"] - out["sec_ret_5"]
+    out["ret_20_vs_sec"] = out["ret_20"] - out["sec_ret_20"]
+    out["vol_20_vs_sec"] = (out["vol_20"] / sec["vol_20"].transform("median") - 1).where(enough)
     return out
 
 

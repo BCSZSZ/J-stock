@@ -4,7 +4,8 @@ Expanding-window folds by calendar year; a purge gap of HORIZON+1 trading days s
 train from test so no training label overlaps the test period. The last year is a final
 holdout and is only evaluated with --holdout.
 
-    .venv/Scripts/python.exe -m src.ml.walkforward [--holdout]
+    .venv/Scripts/python.exe -m src.ml.walkforward [--groups base,market,sector,sector_code] [--seed N] [--holdout]
+    .venv/Scripts/python.exe -m src.ml.walkforward --ablation   # compare feature groups
 """
 
 import argparse
@@ -16,7 +17,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from src.ml.panel import FEATURES, HORIZON, PANEL_FILE
+from src.ml.panel import CATEGORICAL, FEATURE_GROUPS, HORIZON, PANEL_FILE
 
 PURGE = HORIZON + 1
 TEST_YEARS = [2024, 2025]
@@ -59,14 +60,15 @@ def _ic_feval(dates: np.ndarray):
     return feval
 
 
-def train_fold(panel: pd.DataFrame, train_dates: np.ndarray):
+def train_fold(panel: pd.DataFrame, train_dates: np.ndarray, features: list):
     """Early-stop on the last 15% of training dates (purged), then return the model."""
     split = int(len(train_dates) * 0.85)
     fit_dates, valid_dates = train_dates[:split - PURGE], train_dates[split:]
     tr = panel[panel["Date"].isin(fit_dates) & panel["y"].notna()]
     va = panel[panel["Date"].isin(valid_dates) & panel["y"].notna()]
-    dtr = lgb.Dataset(tr[FEATURES], tr["y"], free_raw_data=True)
-    dva = lgb.Dataset(va[FEATURES], va["y"], reference=dtr)
+    cat = [c for c in CATEGORICAL if c in features]
+    dtr = lgb.Dataset(tr[features], tr["y"], categorical_feature=cat, free_raw_data=True)
+    dva = lgb.Dataset(va[features], va["y"], categorical_feature=cat, reference=dtr)
     model = lgb.train(PARAMS, dtr, num_boost_round=2000, valid_sets=[dva], feval=_ic_feval(va["Date"].to_numpy()),
                       callbacks=[lgb.early_stopping(100, verbose=False)])
     return model, len(tr), float(model.best_score["valid_0"]["ic"])
@@ -101,7 +103,9 @@ def backtest(df: pd.DataFrame, score: str, universe_rank: int = 1000):
             turnover = (bought + sold) / TOP_N
             fwd = g.set_index("Code").loc[new, "fwd"]
             nxt = reb[i + 1] if i + 1 < len(reb) else d + pd.Timedelta(days=7)
+            sector_share = g.set_index("Code").loc[new, "S33"].value_counts().iloc[0] / TOP_N
             rows.append({"offset": off, "Date": d, "long": fwd.fillna(0).mean(), "missing": int(fwd.isna().sum()),
+                         "max_sector_share": sector_share,
                          "mkt": g["fwd"].mean(), "topix": g["topix_fwd"].iloc[0], "turnover": turnover,
                          "cal_days": (nxt - d).days})
             held = new
@@ -109,7 +113,8 @@ def backtest(df: pd.DataFrame, score: str, universe_rank: int = 1000):
 
 
 def summarize_backtest(bt: pd.DataFrame) -> dict:
-    out = {"turnover_per_rebalance": round(float(bt["turnover"].mean()), 3), "missing_fwd": int(bt["missing"].sum())}
+    out = {"turnover_per_rebalance": round(float(bt["turnover"].mean()), 3), "missing_fwd": int(bt["missing"].sum()),
+           "max_sector_share": round(float(bt["max_sector_share"].mean()), 3)}
     bt = bt.dropna(subset=["long", "topix"])
     hedged = bt["long"] - bt["topix"] - BORROW_RATE * bt["cal_days"] / 365
     for name, ret in (("long_only", bt["long"]), ("hedged", hedged), ("vs_universe", bt["long"] - bt["mkt"])):
@@ -126,6 +131,12 @@ def evaluate(df: pd.DataFrame, score: str) -> dict:
     ic = daily_ic(df, score)
     res = {"ic_mean": round(float(ic.mean()), 4), "icir": round(float(ic.mean() / ic.std()), 3),
            "ic_pos_days": round(float((ic > 0).mean()), 3), "days": int(ic.size)}
+    # Stock picking alone: score rank vs return relative to the stock's own sector.
+    w = df.dropna(subset=[score, "fwd"]).copy()
+    sec = w.groupby(["Date", "S33"])
+    w["fwd_vs_sec"] = w["fwd"] - sec["fwd"].transform("mean")
+    w["score_in_sec"] = sec[score].rank(pct=True)
+    res["ic_within_sector"] = round(float(daily_ic(w, "score_in_sec", "fwd_vs_sec").mean()), 4)
     top500 = df[df["liq_rank"] <= 500]
     res["ic_mean_top500"] = round(float(daily_ic(top500, score).mean()), 4)
     q = df.dropna(subset=[score, "fwd"]).copy()
@@ -137,8 +148,9 @@ def evaluate(df: pd.DataFrame, score: str) -> dict:
     return res
 
 
-def run(data_root: Path, holdout: bool) -> dict:
-    panel = pd.read_parquet(data_root / PANEL_FILE)
+def run(data_root: Path, holdout: bool, groups: list, panel: pd.DataFrame = None) -> dict:
+    features = [c for g in groups for c in FEATURE_GROUPS[g]]
+    panel = pd.read_parquet(data_root / PANEL_FILE) if panel is None else panel.copy()
     for name, (col, sign) in BASELINES.items():
         panel[name] = sign * panel[col]
     dates = np.sort(panel["Date"].unique())
@@ -146,20 +158,21 @@ def run(data_root: Path, holdout: bool) -> dict:
     preds, folds, importance = [], [], []
     for year in years:
         train_dates, test_dates = split_dates(dates, year)
-        model, n_train, valid_ic = train_fold(panel, train_dates)
+        model, n_train, valid_ic = train_fold(panel, train_dates, features)
         test = panel[panel["Date"].isin(test_dates)].copy()
-        test["model"] = model.predict(test[FEATURES], num_iteration=model.best_iteration)
+        test["model"] = model.predict(test[features], num_iteration=model.best_iteration)
         preds.append(test)
-        importance.append(pd.Series(model.feature_importance("gain"), index=FEATURES, name=year))
+        importance.append(pd.Series(model.feature_importance("gain"), index=features, name=year))
         folds.append({"test_year": year, "train": f"{pd.Timestamp(train_dates[0]).date()} ~ "
                       f"{pd.Timestamp(train_dates[-1]).date()}", "train_rows": n_train,
                       "best_iter": model.best_iteration, "valid_ic": round(valid_ic, 4)})
         print(f"fold {year}: train {folds[-1]['train']} ({n_train} rows), best_iter {model.best_iteration}, "
               f"valid IC {valid_ic:.4f}", flush=True)
     oos = pd.concat(preds, ignore_index=True)
+    tag = "+".join(groups)
     oos[["Date", "Code", "model", "fwd", "topix_fwd", "liq_rank", "blocked"]].to_parquet(
-        data_root / "ml" / "oos_predictions.parquet", index=False)
-    report = {"folds": folds, "by_year": {}, "overall": {}}
+        data_root / "ml" / f"oos_predictions_{tag}.parquet", index=False)
+    report = {"groups": groups, "n_features": len(features), "folds": folds, "by_year": {}, "overall": {}}
     for score in ["model"] + list(BASELINES):
         report["overall"][score] = evaluate(oos, score)
         for year in years:
@@ -169,23 +182,50 @@ def run(data_root: Path, holdout: bool) -> dict:
     return report
 
 
+def _line(label: str, r: dict) -> str:
+    b = r["top1000"]
+    return (f"{label:22s} IC {r['ic_mean']:+.4f} ICIR {r['icir']:+.3f} top500-IC {r['ic_mean_top500']:+.4f} "
+            f"Q1 {r['quintile_excess_5d'][0]:+.4%} Q5 {r['quintile_excess_5d'][-1]:+.4%} | top{TOP_N} vs universe "
+            f"{b['vs_universe@0.00%']['ann']:+.1%} (@0.1% {b['vs_universe@0.10%']['ann']:+.1%}), hedged@0.1% "
+            f"{b['hedged@0.10%']['ann']:+.1%}, turnover {b['turnover_per_rebalance']:.2f}, "
+            f"in-sector IC {r['ic_within_sector']:+.4f}, max sector {b['max_sector_share']:.0%}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-root", default="data")
+    # Phase 2 ablation (3 seeds): market / sector groups gave no stable gain over base, and
+    # sector_code mostly reproduces an equal-weight bank-sector bet. Keep base as the default.
+    ap.add_argument("--groups", default="base", help="comma list of " + ",".join(FEATURE_GROUPS))
+    ap.add_argument("--ablation", action="store_true", help="compare base, +market, +sector, +both, +sector_code")
     ap.add_argument("--holdout", action="store_true", help=f"also evaluate the {HOLDOUT_YEAR} holdout year")
+    ap.add_argument("--seed", type=int, default=PARAMS["seed"])
     args = ap.parse_args()
+    PARAMS["seed"] = args.seed
     root = Path(args.data_root)
-    report = run(root, args.holdout)
-    out = root / "ml" / "reports" / f"phase1_{datetime.now():%Y%m%d_%H%M}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    for score, r in report["overall"].items():
-        b = r["top1000"]
-        print(f"{score:6s} IC {r['ic_mean']:+.4f} ICIR {r['icir']:+.3f} top500-IC {r['ic_mean_top500']:+.4f} | "
-              f"top{TOP_N} hedged ann: gross {b['hedged@0.00%']['ann']:+.1%} "
-              f"@0.1% {b['hedged@0.10%']['ann']:+.1%} @0.2% {b['hedged@0.20%']['ann']:+.1%} "
-              f"turnover {b['turnover_per_rebalance']:.2f}")
-    print(f"-> {out}")
+    runs = ([["base"], ["base", "market"], ["base", "sector"], ["base", "market", "sector"],
+             ["base", "market", "sector", "sector_code"]] if args.ablation
+            else [args.groups.split(",")])
+    panel = pd.read_parquet(root / PANEL_FILE)
+    out_dir = root / "ml" / "reports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    reports = {}
+    for groups in runs:
+        tag = "+".join(groups)
+        print(f"== {tag}", flush=True)
+        report = run(root, args.holdout, groups, panel)
+        reports[tag] = report
+        (out_dir / f"{tag}_{datetime.now():%Y%m%d_%H%M}.json").write_text(
+            json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    print()
+    for tag, report in reports.items():
+        print(_line(f"{tag} model", report["overall"]["model"]))
+        for year, r in report["by_year"].items():
+            print(_line(f"  {year}", r["model"]))
+    first = next(iter(reports.values()))
+    for name in BASELINES:
+        print(_line(f"baseline {name}", first["overall"][name]))
+    print(f"-> {out_dir}")
     return 0
 
 
