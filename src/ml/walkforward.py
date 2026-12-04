@@ -20,7 +20,7 @@ import pandas as pd
 from src.ml.panel import CATEGORICAL, FEATURE_GROUPS, HORIZON, PANEL_FILE
 
 PURGE = HORIZON + 1
-TEST_YEARS = [2024, 2025]
+TEST_YEARS = list(range(2019, 2026))  # 10-year data: panel starts 2017-03, first fold trains on ~2 years
 HOLDOUT_YEAR = 2026
 PARAMS = {
     "objective": "regression", "metric": "None", "learning_rate": 0.05, "num_leaves": 31,
@@ -194,9 +194,10 @@ def _line(label: str, r: dict) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-root", default="data")
-    # Phase 2 ablation (3 seeds): market / sector groups gave no stable gain over base, and
-    # sector_code mostly reproduces an equal-weight bank-sector bet. Keep base as the default.
-    ap.add_argument("--groups", default="base", help="comma list of " + ",".join(FEATURE_GROUPS))
+    # 10-year ablation (2019-2025 folds, 4 seeds): base+market+sector raises IC in every test year
+    # (0.046 -> 0.053 on average) and widens the quintile spread; sector_code adds no stable gain
+    # (its 2024-25 edge was the bank-sector rally). Top-20 returns are within seed noise for all.
+    ap.add_argument("--groups", default="base,market,sector", help="comma list of " + ",".join(FEATURE_GROUPS))
     ap.add_argument("--ablation", action="store_true", help="compare base, +market, +sector, +both, +sector_code")
     ap.add_argument("--holdout", action="store_true", help=f"also evaluate the {HOLDOUT_YEAR} holdout year")
     ap.add_argument("--seed", type=int, default=PARAMS["seed"])
