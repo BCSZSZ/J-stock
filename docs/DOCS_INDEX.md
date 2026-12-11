@@ -19,6 +19,8 @@
 - [Evaluation 退出确认与多终端同步](features/EVALUATION_EXIT_CONFIRMATION_SYNC.md)
 - [Agent 实施设计简报（Momentum + Regime）](AGENT_IMPLEMENTATION_BRIEF_MOMENTUM_REGIME.md)
 - [Overlay 基础层设计](overlays/OVERLAY_FRAMEWORK.md)
+- [规则策略回测框架（2026-12-11）](RULE_BACKTEST_FRAMEWORK_zh.md)
+- [规则策略检验结果](RULE_STRATEGY_RESULTS_zh.md)
 
 ## 清洗说明
 
