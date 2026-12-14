@@ -1,6 +1,7 @@
 """Doc 7.8: does SoftBank Group's (9984) discount to NAV predict its excess return? Train only.
 
-Usage: python -m src.rulebt.sbg_nav
+Usage: python -m src.rulebt.sbg_nav            (doc 7.8, train)
+       python -m src.rulebt.sbg_nav --valid    (doc 7.9, valid: 60-day and discount-level hypotheses)
 Quarterly figures are the first-reported values in SBG's IR data sheets (data/sbg_ir/datasheet_fy*_q*.xlsx,
 sheets "Financial Indicators of SBG" / "NAV & LTV"), trillions of yen. V = equity value of holdings,
 L = adjusted net interest-bearing debt; listed lines are rolled forward daily, everything else held constant.
@@ -16,8 +17,9 @@ from src.rulebt.checks import log_experiment
 from src.rulebt.data import load_frame
 
 CODE, W, W2, COST, ZMIN = "99840", 20, 60, 0.001, 120
-# period, disclosure date (15:00), JP / US valuation dates, V, L, Alibaba, SoftBank Corp, Sprint/T-Mobile, Yahoo Japan
-Q = pd.DataFrame([
+# period, disclosure date (15:00), JP / US valuation dates, V, L, Alibaba, SoftBank Corp, Sprint/T-Mobile, Yahoo Japan,
+# Arm (only for periods valued after its 2023-09-14 listing; earlier Arm values stay inside V and are held constant)
+QTR = pd.DataFrame([
     ("fy2018Q3", "2019-02-06", "2019-02-05", "2019-02-05", 25.38, 3.63, 12.11, 4.33, 2.69, 0.59),
     ("fy2018Q4", "2019-05-09", "2019-05-09", "2019-05-08", 27.30, 4.44, 13.06, 4.46, 2.82, 0.62),
     ("fy2019Q1", "2019-08-07", "2019-08-07", "2019-08-06", 25.85, 4.90, 11.28, 4.70, 2.90, 0.0),
@@ -34,9 +36,17 @@ Q = pd.DataFrame([
     ("fy2021Q4", "2022-05-12", "2022-03-31", "2022-03-31", 23.18, 4.72, 5.23, 2.24, 0.96, 0.0),
     ("fy2022Q1", "2022-08-08", "2022-06-30", "2022-06-30", 21.66, 3.15, 4.48, 2.39, 1.00, 0.0),
     ("fy2022Q2", "2022-11-11", "2022-09-30", "2022-09-30", 19.68, 2.96, 3.03, 2.21, 1.15, 0.0),
-], columns=["period", "disc", "val_jp", "val_us", "V", "L", "baba", "sbkk", "tmus", "yahoo"])
+    ("fy2022Q3", "2023-02-07", "2022-12-31", "2022-12-31", 16.93, 3.08, 2.05, 2.29, 1.15, 0.0),
+    ("fy2022Q4", "2023-05-11", "2023-03-31", "2023-03-31", 15.87, 1.75, 0.71, 2.37, 1.23, 0.0),
+    ("fy2023Q1", "2023-08-08", "2023-06-30", "2023-06-30", 16.90, 1.35, 0.02, 2.39, 1.20, 0.0),
+    ("fy2023Q2", "2023-11-09", "2023-09-30", "2023-09-30", 18.35, 1.94, 0.01, 2.67, 1.27, 0.0, 4.33),
+    ("fy2023Q3", "2024-02-08", "2023-12-31", "2023-12-31", 21.72, 2.49, 0.01, 2.80, 1.62, 0.0, 6.93),
+    ("fy2023Q4", "2024-05-13", "2024-03-31", "2024-03-31", 30.35, 2.55, 0.01, 3.16, 1.76, 0.0, 14.36),
+    ("fy2024Q1", "2024-08-07", "2024-06-30", "2024-06-30", 38.26, 2.98, 0.01, 3.20, 2.42, 0.0, 21.02),
+    ("fy2024Q2", "2024-11-12", "2024-09-30", "2024-09-30", 33.14, 4.13, 0.01, 3.06, 2.51, 0.0, 16.50),
+], columns=["period", "disc", "val_jp", "val_us", "V", "L", "baba", "sbkk", "tmus", "yahoo", "arm"]).fillna({"arm": 0.0})
 for c in ("disc", "val_jp", "val_us"):
-    Q[c] = pd.to_datetime(Q[c])
+    QTR[c] = pd.to_datetime(QTR[c])
 
 
 def asof(s: pd.Series, dates: pd.Index, lag_days: int = 0) -> pd.Series:
@@ -47,29 +57,39 @@ def asof(s: pd.Series, dates: pd.Index, lag_days: int = 0) -> pd.Series:
 
 def nav_on(q: pd.Series, dates: pd.Index, px: dict) -> pd.Series:
     """NAV (trillion yen) on Tokyo dates, rolling q's listed holdings forward from its valuation dates."""
-    us_t = {k: asof(px[k] * px["fx"].reindex(px[k].index).ffill(), dates, 1) for k in ("BABA", "TMUS")}
-    us_0 = {k: asof(px[k] * px["fx"].reindex(px[k].index).ffill(), pd.DatetimeIndex([q["val_us"]])).iloc[0] for k in ("BABA", "TMUS")}
-    jp_r = {k: asof(px[k], dates) / asof(px[k], pd.DatetimeIndex([q["val_jp"]])).iloc[0] for k in ("94340", "46890")}
-    return (q["V"] - q["L"] + q["baba"] * (us_t["BABA"] / us_0["BABA"] - 1) + q["tmus"] * (us_t["TMUS"] / us_0["TMUS"] - 1)
-            + q["sbkk"] * (jp_r["94340"] - 1) + q["yahoo"] * (jp_r["46890"] - 1))
+    us = {"baba": "BABA", "tmus": "TMUS", "arm": "ARM"}
+    nav = q["V"] - q["L"]
+    for col, tk in us.items():
+        if q[col]:
+            yen = px[tk] * px["fx"].reindex(px[tk].index).ffill()
+            nav = nav + q[col] * (asof(yen, dates, 1) / asof(yen, pd.DatetimeIndex([q["val_us"]])).iloc[0] - 1)
+    for col, c in (("sbkk", "94340"), ("yahoo", "46890")):
+        if q[col]:
+            nav = nav + q[col] * (asof(px[c], dates) / asof(px[c], pd.DatetimeIndex([q["val_jp"]])).iloc[0] - 1)
+    return nav
 
 
-def series(root: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    fr = load_frame("train", root, codes=(CODE,)).set_index("Date")
+def series(root: Path, splits: tuple[str, ...] = ("train",)) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    frs = [load_frame(sp, root, codes=(CODE,)).assign(split=sp) for sp in splits]
+    fr = pd.concat(frs).sort_values(["Date", "in_window"]).drop_duplicates("Date", keep="last").set_index("Date")
+    end = fr.index.max()
+    Q = QTR[QTR["disc"] <= end].copy()
     raw = pd.read_parquet(root / "jquants/equities_bars_daily.parquet", columns=["Date", "Code", "C", "AdjFactor"],
                           filters=[("Code", "in", [CODE, "94340", "46890"])])
     raw = raw.assign(Date=pd.to_datetime(raw["Date"]))
-    raw = raw[(raw["Date"] >= "2018-12-01") & (raw["Date"] <= "2022-12-31")]
-    for c in ("94340", "46890"):
-        assert (raw.loc[raw["Code"] == c, "AdjFactor"] == 1).all(), f"{c} has a split in range"
+    raw = raw[(raw["Date"] >= "2018-12-01") & (raw["Date"] <= end)]
     jp = raw.pivot(index="Date", columns="Code", values="C")
+    fac = raw.pivot(index="Date", columns="Code", values="AdjFactor").fillna(1.0)
+    # holdings use split-adjusted closes (9434 split 10:1 on 2024-10-01); 9984 stays raw for market cap below
+    adj = jp * fac[::-1].cumprod()[::-1].shift(-1).fillna(1.0)
     us = pd.read_parquet(root / "sbg_ir/us_close_yahoo.parquet").set_index("Date")
     fx = pd.read_parquet(root / "fx/usdjpy_yahoo_daily.parquet").set_index("Date")["Close"]
-    px = {"BABA": us["BABA"], "TMUS": us["TMUS"], "fx": fx, "94340": jp["94340"], "46890": jp["46890"]}
+    us, fx = us[us.index <= end], fx[fx.index <= end]
+    px = {"BABA": us["BABA"], "TMUS": us["TMUS"], "ARM": us["ARM"], "fx": fx, "94340": adj["94340"], "46890": adj["46890"]}
     tpx = pd.read_parquet(root / "jquants/indices_bars_daily.parquet").query("Code == '0000'")
     tpx = tpx.assign(Date=pd.to_datetime(tpx["Date"])).set_index("Date")["C"].sort_index()
 
-    d = pd.DataFrame({"p": fr["c"].ffill(), "in_window": fr["in_window"]})
+    d = pd.DataFrame({"p": fr["c"].ffill(), "in_window": fr["in_window"], "split": fr["split"]})
     d = d[d.index >= Q["disc"].min() + pd.Timedelta(days=1)]
     d["tpx"] = tpx.reindex(d.index).ffill()
     d["k"] = np.searchsorted(Q["disc"].values, d.index.values, side="left") - 1  # last period disclosed strictly before D
@@ -91,7 +111,7 @@ def series(root: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     past = d["disc_rate"].shift(1)
     d["z"] = (d["disc_rate"] - past.expanding(ZMIN).mean()) / past.expanding(ZMIN).std()
     for n in (W, W2):
-        d[f"fex{n}"] = d["p"].shift(-n) / d["p"] - d["tpx"].shift(-n) / d["tpx"]  # NaN past the train end
+        d[f"fex{n}"] = d["p"].shift(-n) / d["p"] - d["tpx"].shift(-n) / d["tpx"]  # NaN past the last split's end
     return d, Q, px
 
 
@@ -99,6 +119,68 @@ def corr_t(x: pd.Series, y: pd.Series) -> dict:
     z = pd.concat([x, y], axis=1).dropna()
     r, n = z.iloc[:, 0].corr(z.iloc[:, 1]), len(z)
     return {"n": n, "corr": float(r), "t": float(r * np.sqrt((n - 2) / (1 - r * r)))}
+
+
+def nw_slope(x: pd.Series, y: pd.Series, lags: int) -> dict:
+    """OLS slope of y on x with a Newey-West (Bartlett) t-stat."""
+    z = pd.concat([x, y], axis=1).dropna()
+    xc = z.iloc[:, 0] - z.iloc[:, 0].mean()
+    b = float((xc * z.iloc[:, 1]).sum() / (xc * xc).sum())
+    u = (z.iloc[:, 1] - z.iloc[:, 1].mean() - b * xc).values
+    g = xc.values * u
+    s = (g * g).sum() + 2 * sum((1 - l / (lags + 1)) * (g[l:] * g[:-l]).sum() for l in range(1, min(lags, len(g) - 1) + 1))
+    return {"n": len(z), "slope": b, "t_nw": float(b / np.sqrt(s / (xc * xc).sum() ** 2))}
+
+
+def main_valid() -> int:
+    """Doc 7.9: z -> 60-day excess (H1) and discount level -> 20-day excess (H2) on valid, run once."""
+    root = Path("data")
+    d, q, px = series(root, ("train", "valid"))
+    v = d[(d["split"] == "valid") & d["in_window"].fillna(False).astype(bool)]
+    res = {}
+    chk = []
+    for k in range(1, len(q)):
+        if q["disc"].iloc[k] < v.index.min():
+            continue
+        dt = pd.DatetimeIndex([q["val_jp"].iloc[k]])
+        chk.append({"period": q["period"].iloc[k], "reported": round(float(q["V"].iloc[k] - q["L"].iloc[k]), 2),
+                    "rolled_from_prev": round(float(nav_on(q.iloc[k - 1], dt, px).iloc[0]), 2),
+                    "held_const": round(float(q["V"].iloc[k - 1] - q["L"].iloc[k - 1]), 2)})
+    ck = pd.DataFrame(chk)
+    res["nav_check"] = {"mean_abs_err_rolled": float((ck["rolled_from_prev"] / ck["reported"] - 1).abs().mean()),
+                        "mean_abs_err_const": float((ck["held_const"] / ck["reported"] - 1).abs().mean()), "rows": chk}
+    res["discount_by_year"] = {int(y): {"mean": float(g.mean()), "min": float(g.min()), "max": float(g.max())}
+                               for y, g in v["disc_rate"].groupby(v.index.year)}
+    res["H1_60d_nw"] = nw_slope(v["z"], v["fex60"], W2)
+    res["H1_60d_nonoverlap"] = corr_t(v.iloc[::W2]["z"], v.iloc[::W2]["fex60"]) | {
+        "points": [(str(i.date()), round(float(r["z"]), 2), round(float(r["fex60"]), 3)) for i, r in v.iloc[::W2].iterrows() if pd.notna(r["fex60"])]}
+    pts = v.iloc[::W]
+    res["H2_level_20d"] = corr_t(pts["disc_rate"], pts["fex20"])
+    res["H2_by_year"] = {int(y): corr_t(g["disc_rate"], g["fex20"]) for y, g in pts.groupby(pts.index.year)}
+    res["pass"] = {"H1": res["H1_60d_nw"]["slope"] > 0 and res["H1_60d_nw"]["t_nw"] > 2.24,
+                   "H2": res["H2_level_20d"]["corr"] > 0 and res["H2_level_20d"]["t"] > 2.24}
+    # holding rule (reported only): hold 9984 for the next day when D is above the median of all earlier D
+    med = d["disc_rate"].shift(1).expanding(ZMIN).median()
+    hold = (d["disc_rate"] > med).astype(float).where(med.notna())
+    nxt = d["p"].shift(-1) / d["p"] - d["tpx"].shift(-1) / d["tpx"]
+    h, r = hold.reindex(v.index), nxt.reindex(v.index)
+    ok = r.notna() & h.notna()
+    sw = h[ok].diff().abs().fillna(h[ok].iloc[0]).sum()
+    res["hold_rule"] = {"days_held": int(h[ok].sum()), "days_flat": int((1 - h[ok]).sum()),
+                        "held_mean_daily_excess": float(r[ok][h[ok] == 1].mean()), "flat_mean_daily_excess": float(r[ok][h[ok] == 0].mean()),
+                        "held_cum_excess_net": float(r[ok][h[ok] == 1].sum() - sw * COST), "switches": int(sw),
+                        "all_days_mean_daily_excess": float(r[ok].mean())}
+    res["context"] = {"start": str(v.index.min().date()), "end": str(v.index.max().date()), "days": int(len(v)),
+                      "z_mean": float(v["z"].mean()), "z_min": float(v["z"].min()), "z_max": float(v["z"].max())}
+    log_experiment(root, {"strategy": "sbg_nav_7.9", "kind": "valid_check", "split": "valid",
+                          "params": {"W": W, "W2": W2, "cost": COST, "zmin": ZMIN, "t_gate": 2.24},
+                          "result": {k: v_ for k, v_ in res.items() if k not in ("nav_check", "H1_60d_nonoverlap")}
+                          | {"nav_check": {k: v_ for k, v_ in res["nav_check"].items() if k != "rows"}}
+                          | {"H1_60d_nonoverlap": {k: v_ for k, v_ in res["H1_60d_nonoverlap"].items() if k != "points"}}})
+    (root / "rulebt/reports/sbg_nav_valid.json").write_text(json.dumps(res, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    d.to_parquet(root / "rulebt/reports/sbg_nav_daily_valid.parquet")
+    print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
+    return 0
 
 
 def main() -> int:
@@ -160,4 +242,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.stdout.reconfigure(encoding="utf-8")
+    raise SystemExit(main_valid() if "--valid" in sys.argv[1:] else main())
